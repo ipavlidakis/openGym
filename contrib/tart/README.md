@@ -33,7 +33,7 @@ Then HTTPS and the checks in the Compose README.
 | Command | |
 |---|---|
 | `opengym-vm status` | VM, containers, memory, disk, health |
-| `opengym-vm stop` | shuts the VM down cleanly; down until `start` or your next login. `tart stop` cuts the power instead |
+| `opengym-vm stop` | shuts the VM down cleanly and unloads both agents; down until `start` or your next login. `tart stop` cuts the power, and the agent then starts the VM again |
 | `opengym-vm start` | starts it again |
 | `opengym-vm deploy` | after changing `compose.yaml` or `.env` in `~/Services/opengym` |
 | `opengym-vm ssh [command]` | a shell in the VM |
@@ -47,8 +47,13 @@ Logs: `~/Services/opengym/vm/run.log` and `tunnel.log`.
   `opengym-data`. The API's volume is that share, mounted by Docker. A VM started without it
   (plain `tart run opengym`) fails the mount and runs no API, so nothing is written inside the VM.
   `opengym-vm run` refuses to start if the folder is gone.
-- **Shutdown.** Logging out or shutting down the Mac asks the VM to power off cleanly. After a
-  crash or a power cut the agent starts the VM again, and every boot runs `docker compose up -d`.
+- **Shutdown.** `opengym-vm stop`, logging out and shutting down the Mac ask the VM to power off
+  cleanly. A VM that has not done so after 60 seconds (hung, or still in its first seconds of boot)
+  is killed.
+- **Restart.** Whenever Tart exits for any other reason (a crash, a virtualization error even with
+  exit code 0, `poweroff` inside the guest), launchd starts it again, at most once every 15 seconds,
+  and the forward reconnects. Every boot runs `docker compose up -d`. A VM that hangs without
+  exiting is not detected.
 - **One writer.** Over virtio-fs, another process reading a file while it is replaced can briefly
   get "file not found" (never half a file). openGym's API is one process that reads and writes in
   turn, so it is not affected. Do not point another reader or writer, such as the MCP server's
@@ -56,6 +61,9 @@ Logs: `~/Services/opengym/vm/run.log` and `tunnel.log`.
 - **Network.** Tart's default NAT: the VM is not reachable from your LAN. SSH with a key
   (`~/Services/opengym/vm/id_ed25519`) is its only open port; openGym listens on loopback, on both
   sides.
+
+To check the agents' stop and restart behaviour with a fake Tart, leaving your VM alone:
+`./test.sh` (about two minutes).
 
 ## Limits
 

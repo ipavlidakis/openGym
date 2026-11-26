@@ -102,7 +102,8 @@ run() {
     code=0
     wait "$pid" || code=$?
     while kill -0 "$pid" 2>/dev/null; do code=0; wait "$pid" || code=$?; done
-    [ -z "$asked" ] || code=0
+    if [ -n "$asked" ]; then code=0
+    else echo "opengym-vm: $(date '+%F %T') Tart exited without being asked (code $code)" >&2; fi
     exit "$code"
 }
 
@@ -115,7 +116,8 @@ tunnel() {
         -N -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "root@$ip"
 }
 
-# plist <label> <command> <KeepAlive xml>
+# plist <label> <command>. KeepAlive is unconditional: Tart can exit 0 after a virtualization error,
+# so the only way to keep a job down is to unload it (stop).
 plist() {
     cat > "$AGENTS/$1.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -127,9 +129,10 @@ plist() {
     <key>OPENGYM_VM</key><string>$VM</string>
     <key>OPENGYM_ROOT</key><string>$ROOT</string>
     <key>OPENGYM_PORT</key><string>$PORT</string>
+    <key>TART</key><string>$TART</string>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key>$3
+  <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>15</integer>
   <key>ExitTimeOut</key><integer>60</integer>
   <key>StandardOutPath</key><string>$ROOT/vm/$2.log</string>
@@ -137,8 +140,16 @@ plist() {
 </dict></plist>
 EOF
     plutil -lint -s "$AGENTS/$1.plist"
-    launchctl bootout "$DOMAIN/$1" 2>/dev/null || true
-    launchctl bootstrap "$DOMAIN" "$AGENTS/$1.plist"
+}
+
+loaded() { launchctl print "$DOMAIN/$1" >/dev/null 2>&1; }
+
+# bootout returns before the job has exited. Until then bootstrap fails and kickstart does nothing.
+wait_unloaded() {
+    tries=0
+    while loaded "$1"; do
+        tries=$((tries + 1)); [ "$tries" -lt 90 ] || die "$1 is still loaded"; sleep 1
+    done
 }
 
 # The agents run a copy in $ROOT, so switching branches in a checkout cannot break them.
@@ -147,23 +158,31 @@ install_agents() {
     install -m 755 "$SRC/opengym-vm" "$ROOT/vm/opengym-vm"
     mkdir -p "$HOME/.local/bin" "$AGENTS"
     ln -sf "$ROOT/vm/opengym-vm" "$HOME/.local/bin/opengym-vm"
-    # A clean stop (exit 0) stays stopped; a crash is restarted.
-    plist "$VM_AGENT" run '<dict><key>SuccessfulExit</key><false/></dict>'
-    plist "$TUNNEL_AGENT" tunnel '<true/>'
+    plist "$VM_AGENT" run
+    plist "$TUNNEL_AGENT" tunnel
+    stop    # launchd reads a changed plist only when the job is loaded again
+    start
 }
 
 start() {
     for agent in "$VM_AGENT" "$TUNNEL_AGENT"; do
-        launchctl print "$DOMAIN/$agent" >/dev/null 2>&1 ||
-            launchctl bootstrap "$DOMAIN" "$AGENTS/$agent.plist"
+        # An earlier stop may still be shutting the guest down.
+        if launchctl print "$DOMAIN/$agent" 2>/dev/null | grep -q 'state = SIGTERMed'; then
+            wait_unloaded "$agent"
+        fi
+        loaded "$agent" || launchctl bootstrap "$DOMAIN" "$AGENTS/$agent.plist"
+        launchctl kickstart "$DOMAIN/$agent"
     done
-    launchctl kickstart "$DOMAIN/$VM_AGENT"
 }
 
-# `tart stop` cuts the power. USR2 asks the guest to shut down, which stops the containers first.
+# Unloading sends TERM, which run() turns into a clean guest shutdown (`tart stop` cuts the power).
+# A guest still up after ExitTimeOut (60 s) is killed by launchd, which does cut the power.
 stop() {
-    launchctl bootout "$DOMAIN/$TUNNEL_AGENT" 2>/dev/null || true
-    pid=$(vm_pid) || return 0
+    for agent in "$TUNNEL_AGENT" "$VM_AGENT"; do
+        launchctl bootout "$DOMAIN/$agent" 2>/dev/null || true
+        wait_unloaded "$agent"
+    done
+    pid=$(vm_pid) || return 0    # a VM started outside launchd
     kill -USR2 "$pid"
     tries=0
     while vm_pid >/dev/null; do
