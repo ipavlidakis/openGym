@@ -74,5 +74,11 @@ opengym-vm stop
 launchctl disable gui/$(id -u)/com.local.opengym-vm
 ```
 
+Once the source has stopped, create the private migration archive on the Mac:
+
+```bash
+(umask 077; tar -C ~/Services/opengym -czf opengym-data.tgz data) && shasum -a 256 opengym-data.tgz
+```
+
 To roll back: `launchctl enable gui/$(id -u)/com.local.opengym-vm`, then `opengym-vm start`.
 Do not copy `compose.override.yaml` to the Linux server; it uses `./data`.

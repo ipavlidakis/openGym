@@ -45,7 +45,8 @@ curl -si -X OPTIONS "$ORIGIN/api/pair/redeem" -H 'Origin: capacitor://localhost'
 
 ## Update
 
-Copy `data/` first. Change both image lines to the new tag and index digest, then
+Stop the stack with `docker compose stop` before taking a manual copy of `data/`.
+Change both image lines to the new tag and index digest, then
 `docker compose pull && docker compose up -d`.
 
 ## Move to another server
@@ -57,7 +58,7 @@ Only one server may take writes at any moment. openGym does not merge two server
 3. Copy the **whole** data folder (users, passkeys, profiles, `secret`, `vapid.json`, `uploads/`)
    over a private connection. The archive can sign anyone in: protect it and delete it afterwards.
    ```bash
-   tar -C ~/opengym -czf opengym-data.tgz data && shasum -a 256 opengym-data.tgz
+   (umask 077; tar -C ~/opengym -czf opengym-data.tgz data) && shasum -a 256 opengym-data.tgz
    # destination: compare the checksum (sha256sum), then
    sudo tar -C ~/opengym -xzpf opengym-data.tgz
    ```
