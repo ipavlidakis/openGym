@@ -1,0 +1,34 @@
+# openGym 1.4.5 from the official multi-arch images (amd64, arm64), pinned by digest.
+# Copy this file and .env.example (as .env) into an empty folder, then: docker compose up -d
+# The web container listens on this machine's loopback only; put your own HTTPS in front.
+name: opengym
+
+services:
+  api:
+    image: ghcr.io/duartesantos8/opengym-api:1.4.5@sha256:397c83e9ac33a413bc8f21e66b2e55038100fc7f9da900d80be28b30fbb12ea8
+    restart: unless-stopped
+    init: true          # node as process 1 ignores the stop signal and is killed 10 s later
+    env_file: .env
+    environment:
+      - RP_ID=${RP_ID:?set RP_ID in .env}
+      - ORIGIN=${ORIGIN:?set ORIGIN in .env}
+      - PORT=3000
+      - DATA_DIR=/data
+      - TRUST_PROXY=1
+    volumes:
+      - ./data:/data    # users, passkeys, profiles, session secret: this is what you back up
+
+  web:
+    image: ghcr.io/duartesantos8/opengym-web:1.4.5@sha256:e621677554302a0e1745e3b8c90acddc7d7149e118c4d683d51c13aa88f47d27
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${WEB_PORT:-18080}:8080"
+    environment:
+      - NGINX_PORT=8080
+      - BACKEND=api
+      - PORT=3000
+      # Docker's embedded DNS. Another runtime may need its own.
+      - RESOLVER=${RESOLVER:-127.0.0.11}

@@ -1,0 +1,195 @@
+#!/bin/sh
+# openGym in a small Alpine Linux VM under Tart, on an Apple silicon Mac. See README.md here.
+#   create    build the VM (once)          deploy   copy the Compose files in and (re)start openGym
+#   install   start it at login            status   VM, containers, health
+#   start     start VM and forward         stop     clean guest shutdown, stays down
+#   ssh [cmd] a shell in the VM            run, tunnel   what the two launch agents execute
+set -eu
+
+VM=${OPENGYM_VM:-opengym}
+ROOT=${OPENGYM_ROOT:-$HOME/Services/opengym}    # compose files, .env, data/ and vm/
+PORT=${OPENGYM_PORT:-18080}                     # loopback port on the Mac and in the VM
+CPUS=${OPENGYM_CPUS:-1}
+MEMORY_MB=${OPENGYM_MEMORY_MB:-1024}
+DISK_GB=${OPENGYM_DISK_GB:-4}                   # sparse: costs what is written; can only grow
+TART=${TART:-/opt/homebrew/bin/tart}
+SRC=$(cd "$(dirname "$0")" && pwd)
+KEY=$ROOT/vm/id_ed25519
+AGENTS=$HOME/Library/LaunchAgents
+VM_AGENT=com.local.$VM-vm
+TUNNEL_AGENT=com.local.$VM-tunnel
+DOMAIN=gui/$(id -u)
+
+IMAGE=alpine-3.24.4-aarch64-tiny-r0
+IMAGE_URL=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/$IMAGE.raw.tar.gz
+IMAGE_SHA512=06d361333ee83b74a67d4000fe19dbd0bd9b92e3175dc1a98187e61056a874dfe543d26bb8cc3c361fe14de54f13d2f7e6a44df5854edc9d439979d29021e4d8
+
+die() { echo "opengym-vm: $*" >&2; exit 1; }
+
+exists() { "$TART" list --source local --quiet | grep -qx "$VM"; }
+
+vm_pid() { pgrep -f "^[^ ]*/tart run $VM( |\$)"; }
+
+# address <seconds to wait>. First boot asks for its lease under a name Tart does not look up,
+# so fall back to the Mac's ARP table.
+address() { "$TART" ip "$VM" --wait "$1" 2>/dev/null || "$TART" ip "$VM" --resolver=arp; }
+
+# guest <ssh options and command...>. The VM's address changes, so its key is pinned by name.
+guest() {
+    ip=$(address "${WAIT:-30}") || return 1
+    ssh -F /dev/null -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 \
+        -o UserKnownHostsFile="$ROOT/vm/known_hosts" -o HostKeyAlias="$VM" \
+        -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR "root@$ip" "$@"
+}
+
+# Waits until SSH answers, reading the address again each time: a VM that is still booting may be
+# listed under an earlier one.
+wait_guest() {
+    tries=0
+    until WAIT=2 guest true 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 60 ] || return 1
+        sleep 2
+    done
+}
+
+create() {
+    exists && die "VM $VM already exists"
+    [ -f "$SRC/provision.sh" ] || die "run create from contrib/tart (provision.sh is missing)"
+    mkdir -p "$ROOT/data" "$ROOT/vm"
+    chmod 700 "$ROOT" "$ROOT/data" "$ROOT/vm"
+    [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C "$VM-admin" -f "$KEY"
+    rm -f "$ROOT/vm/known_hosts"
+
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL -o "$work/image.tar.gz" "$IMAGE_URL"
+    echo "$IMAGE_SHA512  $work/image.tar.gz" | shasum -a 512 -c - >/dev/null || die "image checksum mismatch"
+    tar -xSzf "$work/image.tar.gz" -C "$work" disk.raw
+
+    mkdir "$work/seed"
+    printf 'instance-id: %s\nlocal-hostname: %s\n' "$VM" "$VM" > "$work/seed/meta-data"
+    { printf '#!/bin/sh\nPUBKEY="%s"\n' "$(cat "$KEY.pub")"; cat "$SRC/provision.sh"; } > "$work/seed/user-data"
+    hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o "$work/seed.iso" "$work/seed"
+
+    "$TART" create --linux --disk-size 1 "$VM"
+    "$TART" set "$VM" --disk "$work/disk.raw"
+    "$TART" set "$VM" --disk-size "$DISK_GB" --cpu "$CPUS" --memory "$MEMORY_MB"
+
+    "$TART" run "$VM" --no-graphics --disk "$work/seed.iso:ro" &
+    pid=$!
+    tries=0
+    until WAIT=5 guest test -f /etc/opengym-provisioned 2>/dev/null; do
+        kill -0 "$pid" 2>/dev/null || die "the VM stopped during first boot"
+        tries=$((tries + 1))
+        [ "$tries" -lt 60 ] || die "first boot did not finish; look with: $TART run $VM --serial"
+        sleep 5
+    done
+    guest poweroff
+    wait "$pid"
+    echo "created $VM: $CPUS CPU, $MEMORY_MB MB RAM, $DISK_GB GB disk"
+}
+
+# Foreground VM, with the data folder shared. openGym's data volume only mounts when this share is
+# there, so a VM started any other way runs no openGym rather than writing inside the VM.
+run() {
+    [ -d "$ROOT/data" ] || die "$ROOT/data is missing; not starting"
+    "$TART" run "$VM" --no-graphics --dir="$ROOT/data:tag=opengym-data" &
+    pid=$!
+    # launchd sends TERM at logout and shutdown. USR2 makes Tart ask the guest to power off.
+    asked=
+    trap 'asked=1; kill -USR2 "$pid" 2>/dev/null || true' TERM INT
+    code=0
+    wait "$pid" || code=$?
+    while kill -0 "$pid" 2>/dev/null; do code=0; wait "$pid" || code=$?; done
+    [ -z "$asked" ] || code=0
+    exit "$code"
+}
+
+# Foreground forward: Mac loopback -> VM loopback. Nothing listens on the Mac's network.
+tunnel() {
+    ip=$(address 60)
+    exec ssh -F /dev/null -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 \
+        -o UserKnownHostsFile="$ROOT/vm/known_hosts" -o HostKeyAlias="$VM" -o StrictHostKeyChecking=yes \
+        -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+        -N -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "root@$ip"
+}
+
+# plist <label> <command> <KeepAlive xml>
+plist() {
+    cat > "$AGENTS/$1.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$1</string>
+  <key>ProgramArguments</key><array><string>$ROOT/vm/opengym-vm</string><string>$2</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>OPENGYM_VM</key><string>$VM</string>
+    <key>OPENGYM_ROOT</key><string>$ROOT</string>
+    <key>OPENGYM_PORT</key><string>$PORT</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>$3
+  <key>ThrottleInterval</key><integer>15</integer>
+  <key>ExitTimeOut</key><integer>60</integer>
+  <key>StandardOutPath</key><string>$ROOT/vm/$2.log</string>
+  <key>StandardErrorPath</key><string>$ROOT/vm/$2.log</string>
+</dict></plist>
+EOF
+    plutil -lint -s "$AGENTS/$1.plist"
+    launchctl bootout "$DOMAIN/$1" 2>/dev/null || true
+    launchctl bootstrap "$DOMAIN" "$AGENTS/$1.plist"
+}
+
+# The agents run a copy in $ROOT, so switching branches in a checkout cannot break them.
+install_agents() {
+    exists || die "create the VM first"
+    install -m 755 "$SRC/opengym-vm" "$ROOT/vm/opengym-vm"
+    mkdir -p "$HOME/.local/bin" "$AGENTS"
+    ln -sf "$ROOT/vm/opengym-vm" "$HOME/.local/bin/opengym-vm"
+    # A clean stop (exit 0) stays stopped; a crash is restarted.
+    plist "$VM_AGENT" run '<dict><key>SuccessfulExit</key><false/></dict>'
+    plist "$TUNNEL_AGENT" tunnel '<true/>'
+}
+
+start() {
+    for agent in "$VM_AGENT" "$TUNNEL_AGENT"; do
+        launchctl print "$DOMAIN/$agent" >/dev/null 2>&1 ||
+            launchctl bootstrap "$DOMAIN" "$AGENTS/$agent.plist"
+    done
+    launchctl kickstart "$DOMAIN/$VM_AGENT"
+}
+
+# `tart stop` cuts the power. USR2 asks the guest to shut down, which stops the containers first.
+stop() {
+    launchctl bootout "$DOMAIN/$TUNNEL_AGENT" 2>/dev/null || true
+    pid=$(vm_pid) || return 0
+    kill -USR2 "$pid"
+    tries=0
+    while vm_pid >/dev/null; do
+        tries=$((tries + 1)); [ "$tries" -lt 45 ] || die "still running; to cut the power: $TART stop $VM"; sleep 2
+    done
+}
+
+deploy() {
+    for f in compose.yaml compose.override.yaml .env; do [ -f "$ROOT/$f" ] || die "$ROOT/$f is missing"; done
+    wait_guest || die "the VM does not answer; is it started?"
+    COPYFILE_DISABLE=1 tar -C "$ROOT" -cf - compose.yaml compose.override.yaml .env |
+        guest 'tar -C /opt/opengym -xf - && chown root:root /opt/opengym/* /opt/opengym/.env &&
+               cd /opt/opengym && docker compose pull -q && docker compose up -d --remove-orphans'
+}
+
+status() {
+    "$TART" list --source local | awk -v vm="$VM" 'NR == 1 || $2 == vm'
+    WAIT=3 guest 'cd /opt/opengym && docker compose ps 2>/dev/null; free -m; df -h /' || echo "VM not reachable"
+    curl -fsS -m 5 "http://127.0.0.1:$PORT/api/health" && echo || echo "no answer on 127.0.0.1:$PORT"
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case $cmd in
+    create|run|tunnel|start|stop|deploy|status) "$cmd" ;;
+    install) install_agents ;;
+    ssh) guest "$@" ;;
+    *) sed -n '2,6p' "$0" >&2; exit 2 ;;
+esac
